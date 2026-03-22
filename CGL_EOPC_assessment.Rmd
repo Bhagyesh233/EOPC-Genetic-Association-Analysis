@@ -1,0 +1,225 @@
+
+
+
+```{r}
+library(data.table)
+library(tidyverse)
+
+```
+
+## Data Loading
+```{r}
+phenotypes <- fread("/Users/bhava/Downloads/phenotypes.tsv")
+variants <- read_table("/Users/bhava/Downloads/candidate_EOPC_variants.allele_counts.tsv")
+```
+
+## Intial Inspections
+```{r}
+head(phenotypes)
+```
+
+```{r}
+str(phenotypes)
+summary(phenotypes)
+```
+## We check for Duplicates
+```{r}
+sum(duplicated(phenotypes$sample_id)) 
+```
+
+
+```{r}
+hist(phenotypes$age, breaks=50, main="Age distribution")
+hist(phenotypes$bmi, breaks=50, main="BMI distribution")
+
+```
+As we can observe from this, the age and BMI are normally distributed with no extremes. This indicates us that there are no outlier issues.
+
+## Handling the missing values(NA)
+```{r}
+colSums(is.na(phenotypes))
+```
+## Given that age and bmi are both continouous covariate and NA values represent a small portion of the overall population, we proceed with median imputation as does not distort the distribution and is robust towards outliers.
+
+```{r}
+phenotypes$age[is.na(phenotypes$age)] <- median(phenotypes$age, na.rm = TRUE)
+phenotypes$bmi[is.na(phenotypes$bmi)] <- median(phenotypes$bmi, na.rm = TRUE)
+```
+
+## Since the 'smoking' variable is categorical and the amount of NA values high, we choose not to impute and rather replace it with "missing".
+```{r}
+phenotypes$smoking_history <- as.character(phenotypes$smoking_history)
+phenotypes$smoking_history[is.na(phenotypes$smoking_history)] <- "missing"
+phenotypes$smoking_history <- factor(phenotypes$smoking_history)
+
+```
+
+
+```{r}
+colSums(is.na(phenotypes))
+```
+
+## Inspecting the Germline variant calls
+```{r}
+dim(variants)
+
+head(variants)
+```
+
+## standardize the sample ID column and finding common samples
+```{r}
+colnames(phenotypes)[colnames(phenotypes) == "#sample_id"] <- "sample_id"
+
+rownames(phenotypes) <- phenotypes$sample_id
+
+common_samples <- intersect(colnames(variants), rownames(phenotypes))
+
+length(common_samples)
+```
+
+
+# Variant QC
+```{r}
+# genotype matrix
+gen_mat <- as.matrix(variants[, -1])
+
+# MAF
+alt_count <- rowSums(gen_mat, na.rm = TRUE)
+total_alleles <- 2 * rowSums(!is.na(gen_mat))
+freq <- alt_count / total_alleles
+maf <- pmin(freq, 1 - freq)
+
+# Missingness
+missingness <- rowSums(is.na(gen_mat)) / ncol(gen_mat)
+
+# Variant filtering, based on QC thresholds
+keep <- (maf >= 0.01) & (missingness <= 0.05)
+
+variants_qc <- variants[keep, ]
+
+```
+
+
+## Number of Variants that are retained after QC
+```{r}
+nrow(variants_qc)
+```
+
+
+# Association Analysis
+```{r}
+geno_qc <- as.matrix(variants_qc[, -1])
+```
+
+## Transposing and merging the two data set
+```{r}
+geno_t <- t(geno_qc)
+
+geno_df <- as.data.frame(geno_t)
+
+colnames(geno_df) <- variants_qc$`#variant`
+
+geno_df$sample_id <- colnames(geno_qc) 
+
+merged_data <- merge(phenotypes, geno_df, by = "sample_id")
+
+```
+
+Now that the merged dataset is ready, we can finally build our model. I chose logistic regression in this case, as it handles binary case/control outcome while adjusting for multiple covariates simultaneously. This will allow us to estimate genetic effect sizes (odds ratios) independent of confounding factors.
+
+## test Logistic regression model
+```{r}
+variant_name <- colnames(geno_df)[1]
+variant_name
+
+model <- glm(pancreas_cancer ~ merged_data[[variant_name]] + age + sex + ancestry + smoking_history + bmi + PC1 + PC2 + PC3 + PC4 + PC5,
+             data = merged_data,
+             family = binomial)
+
+summary(model)
+```
+
+## Variant columns in the merged dataset
+
+```{r}
+variant_cols <- colnames(merged_data)[13:ncol(merged_data)]
+
+length(variant_cols)
+
+```
+
+## Logistic Regression for every variant
+
+```{r}
+results <- data.frame()
+
+for(var in variant_cols) {
+  
+  # Logistic regression
+  model <- glm(pancreas_cancer ~ merged_data[[var]] + age + sex + ancestry + 
+                 smoking_history + bmi + PC1 + PC2 + PC3 + PC4 + PC5,
+               data = merged_data,
+               family = binomial)
+  
+  # We Extract coefficient for the variant, which is in row 2
+  coef <- summary(model)$coefficients[2, ]
+  
+  #  Storage
+  results <- rbind(results, data.frame(
+    variant_id = var,
+    beta = coef[1],
+    se = coef[2],
+    pval = coef[4],
+    OR = exp(coef[1])
+  ))
+}
+
+head(results)
+```
+
+# The top 100 variants by strength of association
+
+```{r}
+results <- results[order(results$pval), ]
+
+results <- results %>%
+  separate(variant_id, into = c("chr", "position", "ref_allele", "alt_allele"), 
+           sep = "_", remove = FALSE) %>%
+  mutate(position = as.numeric(position))
+
+top100 <- head(results, 100)
+
+top100
+
+```
+
+## Visualization
+
+I chose the manhattan plot because it helps us identify both which variants are significantly associated with EOPC and whether they cluster in specific chromosomal regions.
+```{r}
+# Manhattan plot
+manhattan <- ggplot(results, aes(x = position, y = -log10(pval))) +
+  geom_point(alpha = 0.6, size = 2) +
+  geom_hline(yintercept = -log10(0.05/1837), 
+             linetype = "dashed", color = "red") +
+  labs(
+    title = "Genetic Association with EOPC",
+    subtitle = "Chromosome-18 Candidate Variants",
+    x = "Position on Chromosome 18 (bp)",
+    y = "-log10(P-value)",
+    caption = "Red line: Bonferroni threshold"
+  ) +
+  theme_minimal()
+
+ggsave("manhattan_plot.png", manhattan, width = 10, height = 6)
+manhattan
+```
+In this plot,  y-axis shows -log10(p-values), where higher points indicate stronger associations. . The red dashed line represents the Bonferroni-corrected significance threshold (p < 2.7e-5). Three variants exceed this threshold, with the strongest signal at ~30 Mb (p ~ 1e-12).
+
+
+```{r}
+write.csv(top100, "top100_EOPC_variants.csv", row.names = FALSE)
+```
+
+
+
